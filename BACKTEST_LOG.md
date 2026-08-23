@@ -1344,3 +1344,105 @@ last item on that repo's original test-coverage checklist. Full detail in
    merge) — that repo's next task should come from its other checklist
    categories (data robustness, scoring-quality sanity checks) rather than
    more test files for their own sake.
+
+### 2026-08-23 (status check — egress still blocked; PR #2 confirmed merged; reviewed f4e4d58/PR #3/PR #4 for further gaps, none found; no new PR)
+
+**Egress re-tested, same method as every prior check**: `api.binance.com`,
+`api.coingecko.com`, `api.kraken.com` all still `403` at the CONNECT tunnel
+stage (`gateway answered 403 to CONNECT (policy denial or upstream
+failure)` per `$HTTPS_PROXY/__agentproxy/status`), `pypi.org` still `200`
+as control. No change from every check since 2026-08-02. `fetch_history()`
+still has no offline fallback. **No new backtest was possible this
+session.** The outstanding tasks from this routine's own seed instructions
+— the plain-CLI reproduction of ~90/100 BTC / ~84/100 SOL now that PR #2
+has merged, and the full-pipeline UNIUSDT run — remain blocked.
+
+**PR state checked directly.** **PR #2 is confirmed merged** (`merged:
+true`, into `main` as of 2026-08-20) — `main`'s `backtest.py` now actually
+reads `cfg["use_limit_orders"]` in the baseline/robustness sim, as PR #2
+described. Two more PRs are open, both legitimate and already logged on
+their own branches (their log entries are just not on `main` yet, since
+they haven't merged — same pattern as every PR before them):
+- **PR #3** ("Persist paper-mode pending limit orders across restarts",
+  opened 08-21, 2 days old) — fixes `save_trader_state()` never persisting
+  the module-level `pending_limit_orders` dict used in paper mode.
+- **PR #4** ("Fix LiveTrader losing partial fills on limit-order expiry
+  cancel", opened 08-22, 1 day old) — fixes `cancel_pending_order()`
+  discarding a partial fill instead of converting it into a tracked
+  position.
+
+Both are real, independently-verified fixes to gaps in the human's direct
+`f4e4d58` commit (2026-08-20, added live-order execution + state
+persistence). Neither is stale enough to flag as stuck yet.
+
+**Checked whether PR #3 and PR #4 will merge cleanly together**, since both
+touch `bot.py`'s live-order code and a human may want to merge both:
+`git merge-tree` on the two branches shows **no conflict in `bot.py`** —
+PR #3 touches `save_trader_state`/`restore_trader`/the paper-mode
+`pending_limit_orders` dict, PR #4 touches only
+`LiveTrader.cancel_pending_order()` and its call site in `run()`'s expiry
+branch, and the two hunks combine cleanly. The only conflict is a trivial
+`BACKTEST_LOG.md` append-conflict (both PRs' log entries land at the same
+spot in the file) — the same log-append conflict this repo has hit and
+resolved several times before merging PR #1 and PR #2. Safe to review and
+merge both without worrying about a code-level clash.
+
+**Spent the rest of the session on the open ask from the 08-22 entry**:
+"worth another close read of `place_limit_buy`/`check_pending_order`/
+`_round_price` edge cases... none were found beyond what's fixed [in PR
+#4], but they weren't exhaustively fuzzed either." Re-read all three
+functions plus `_symbol_filters`, `restore_trader`, and `save_trader_state`
+line by line against the two already-fixed gaps, specifically checking:
+whether `t.trades` (persisted raw, not through `_ser_*`) could contain a
+non-JSON-serializable `datetime` and silently break `save_trader_state`'s
+broad `except Exception` — checked both `trades.append()` call sites
+(PaperTrader line ~1416, LiveTrader line ~1667), both store `"ts":
+datetime.now(timezone.utc).isoformat()` as a string, not a raw datetime, so
+this is safe; whether `_round_price`'s `-math.log(tick, 10)` decimal-place
+math misbehaves for whole-number tick sizes (e.g. `tick=1`) — traced
+through manually, matches the existing (already-shipped, presumably
+already-tested) `_round_qty` pattern exactly, no issue; whether
+`check_pending_order()`'s terminal-status list omits a real Binance order
+status — `FILLED`, `CANCELED`, `EXPIRED`, `REJECTED`, `PENDING_CANCEL` are
+all treated as terminal/gone (except FILLED), everything else (`NEW`,
+`PARTIALLY_FILLED`) correctly falls through to `"pending"`; whether
+`restore_trader()` mishandles a `PaperTrader` (no `pending_order`
+attribute) — `hasattr(trader, "pending_order")` guards that branch
+correctly, matches PR #3's own fix. **No new gap found** — PR #3 and PR #4
+together look like a complete fix for `f4e4d58`'s live-order/persistence
+code, not a partial one.
+
+**No CONFIG or code changes made this session** — nothing new to fix
+beyond what's already in the two open PRs, and opening a third PR into an
+already-small, already-healthy 2-PR backlog (both under 2 days old, well
+short of PR #2's 14-day wait before it got attention) wouldn't add value.
+This entry is committed directly to `main` (log-only, no code change), same
+established exception as prior status-only sessions.
+
+**No push notification sent.** Nothing materially new or urgent: egress
+block is unchanged, the PR backlog across both repos shrank since the
+08-20 peak (was 5, now 4: this repo's #3/#4, stock-advisory's #7/#11) and
+isn't stuck the way PR #2 once was, and there's no fresh finding that
+changes what a human needs to do differently. A notification would be
+noise on an unchanged trajectory.
+
+**What a stranger should do next:**
+1. **PR #3 and PR #4 are both safe to review and merge together** — narrow,
+   non-conflicting, independently verified (see above). Merging both
+   resolves `f4e4d58`'s two known gaps in one pass.
+2. If egress is ever restored, the highest-value action is still the one
+   named in every entry since 08-06: run the plain CLI
+   (`python backtest.py --symbol BTCUSDT --strategy auto --days 1095`, then
+   SOLUSDT) against current `main` and confirm it reproduces ~90/100 BTC /
+   ~84/100 SOL without a custom script (PR #2 is merged, so this should now
+   work as documented). Then UNIUSDT — 18+ consecutive days blocked now.
+3. The trade_count/readiness human decision (2026-08-04/05 entries) is
+   still open and unaddressed.
+4. If a human wants a *third* close-reading pass on the live-order code
+   before merging PR #3/#4, this session's review (above) plus 08-21's plus
+   08-22's is now three independent passes finding two total gaps, both
+   already fixed — diminishing-returns territory; further value from here
+   likely comes from an actual Binance testnet exercise (flagged in both
+   PRs' descriptions) rather than a fourth read-through.
+5. Re-check egress before assuming another blocked day — same fast `curl`
+   check as always, in case the policy changes without notice.
