@@ -58,9 +58,75 @@ except ImportError:
 
 
 # ─────────────────────────────────────────────────────────────
+#  OFFLINE CANDLE CACHE
+#  Populated as a side effect of every successful live fetch, so a
+#  symbol/interval fetched once (from any environment with working
+#  Binance egress) becomes available to `--offline` runs afterwards,
+#  including in environments where the exchange API is blocked.
+#  This NEVER changes behavior for a normal (non---offline) run beyond
+#  writing/updating these files — the live fetch path itself is untouched.
+# ─────────────────────────────────────────────────────────────
+DATA_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data_cache")
+
+
+def _cache_path(symbol: str, interval: str, cache_dir: str) -> str:
+    return os.path.join(cache_dir, f"{symbol}_{interval}.csv")
+
+
+def _load_cache(symbol: str, interval: str, cache_dir: str):
+    path = _cache_path(symbol, interval, cache_dir)
+    if not os.path.exists(path):
+        return None
+    df = pd.read_csv(path, parse_dates=["open_time"])
+    df["open_time"] = pd.to_datetime(df["open_time"], utc=True)
+    return df.sort_values("open_time").reset_index(drop=True)
+
+
+def _save_cache(symbol: str, interval: str, df: pd.DataFrame, cache_dir: str) -> None:
+    os.makedirs(cache_dir, exist_ok=True)
+    path = _cache_path(symbol, interval, cache_dir)
+    existing = _load_cache(symbol, interval, cache_dir)
+    combined = pd.concat([existing, df]) if existing is not None else df
+    combined = (
+        combined.drop_duplicates(subset="open_time")
+        .sort_values("open_time")
+        .reset_index(drop=True)
+    )
+    combined.to_csv(path, index=False)
+
+
+# ─────────────────────────────────────────────────────────────
 #  FETCH HISTORICAL CANDLES  (handles Binance 1000-candle limit)
 # ─────────────────────────────────────────────────────────────
-def fetch_history(client: Client, symbol: str, interval: str, days: int) -> pd.DataFrame:
+def fetch_history(client, symbol: str, interval: str, days: int,
+                   cache_dir: str = DATA_CACHE_DIR) -> pd.DataFrame:
+    """
+    client=None means offline mode: no network call is attempted at all,
+    the on-disk cache (written by prior live runs) is the only data source.
+    Used only when the caller explicitly opts into --offline.
+    """
+    if client is None:
+        cached = _load_cache(symbol, interval, cache_dir)
+        if cached is None or cached.empty:
+            raise RuntimeError(
+                f"--offline requested but no cached data for {symbol} {interval} "
+                f"in {cache_dir} — run once with live Binance access first to "
+                f"populate the cache."
+            )
+        end = cached["open_time"].max()
+        start = end - pd.Timedelta(days=days)
+        window = cached[cached["open_time"] >= start].reset_index(drop=True)
+        span_days = (cached["open_time"].max() - cached["open_time"].min()).days
+        print(
+            f"  \033[93mOFFLINE/CACHED DATA for {symbol} {interval}: "
+            f"{window['open_time'].min()} .. {window['open_time'].max()} "
+            f"({len(window)} candles, cache spans {span_days}d total). "
+            f"NOT live data — do not treat any readiness verdict from this run "
+            f"as a real live-readiness confirmation.\033[0m"
+        )
+        window.attrs["offline_cache"] = True
+        return window
+
     ms_per_day  = 86_400_000
     end_ms      = int(datetime.now(timezone.utc).timestamp() * 1000)
     start_ms    = end_ms - days * ms_per_day
@@ -90,7 +156,15 @@ def fetch_history(client: Client, symbol: str, interval: str, days: int) -> pd.D
     for c in ("open", "high", "low", "close", "volume"):
         df[c] = df[c].astype(float)
     df["open_time"] = pd.to_datetime(df["open_time"], unit="ms", utc=True)
-    return df.iloc[:-1].reset_index(drop=True)
+    df = df.iloc[:-1].reset_index(drop=True)
+
+    try:
+        _save_cache(symbol, interval, df, cache_dir)
+    except Exception as e:
+        print(f"  \033[93mWarning: failed to write offline cache for {symbol} {interval}: {e}\033[0m")
+
+    df.attrs["offline_cache"] = False
+    return df
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1098,6 +1172,8 @@ def _run_one_symbol(client, symbol, days, strategies, cfg, fg_val,
         print(f"  {R}ERROR fetching {symbol}: {e}{RST}")
         return None, None
 
+    used_offline_cache = bool(df_4h.attrs.get("offline_cache") or df_1d.attrs.get("offline_cache"))
+
     results, trades_by_strat, splits_by_strat = {}, {}, {}
     wf_by_strat, robust_by_strat, readiness_by_strat = {}, {}, {}
     concentration_by_strat = {}
@@ -1163,6 +1239,7 @@ def _run_one_symbol(client, symbol, days, strategies, cfg, fg_val,
         "readiness_by_strat":    readiness_by_strat,
         "concentration_by_strat": concentration_by_strat,
         "risk_model":            risk_model,
+        "used_offline_cache":    used_offline_cache,
     }
     return results, all_data
 
@@ -1188,14 +1265,29 @@ def main() -> None:
     parser.add_argument("--output",         default="backtest_results.json")
     parser.add_argument("--no-robustness",  action="store_true",
                         help="Skip robustness tests (faster)")
+    parser.add_argument("--offline",        action="store_true",
+                        help="Use the on-disk candle cache (data_cache/) instead of "
+                             "hitting Binance. No network calls are made at all. Only "
+                             "works for symbol/interval pairs a prior live run already "
+                             "cached. Results are for offline dev/testing only — never "
+                             "treat a --offline readiness verdict as a live confirmation.")
     args = parser.parse_args()
+
+    if args.offline and args.universe > 0:
+        parser.error("--offline is incompatible with --universe (universe selection "
+                      "needs a live ticker call)")
 
     cfg             = dict(CONFIG)
     initial_balance = cfg.get("paper_balance", 200.0)
 
-    api_key    = cfg.get("api_key",    "") or os.environ.get("BINANCE_KEY",    "")
-    api_secret = cfg.get("api_secret", "") or os.environ.get("BINANCE_SECRET", "")
-    client     = Client(api_key, api_secret)
+    if args.offline:
+        print(f"{Y}Running in --offline mode: no Binance calls will be made, "
+              f"using data_cache/ only.{RST}")
+        client = None
+    else:
+        api_key    = cfg.get("api_key",    "") or os.environ.get("BINANCE_KEY",    "")
+        api_secret = cfg.get("api_secret", "") or os.environ.get("BINANCE_SECRET", "")
+        client     = Client(api_key, api_secret)
 
     # ── Build symbol list ─────────────────────────────────────
     if args.universe > 0:
@@ -1340,6 +1432,9 @@ def main() -> None:
         top_s, top_r = ranked[0]
         col = G if top_r["ready"] else R
         print(f"\n  {'═'*72}")
+        if all_data.get("used_offline_cache"):
+            print(f"  {Y}*** OFFLINE/CACHED DATA — this verdict is NOT a live-readiness "
+                  f"confirmation, re-run with live Binance access before trusting it ***{RST}")
         print(f"  OVERALL VERDICT: {col}{'READY FOR PAPER LIVE' if top_r['ready'] else 'NOT READY FOR LIVE'}{RST}")
         print(f"  Best strategy: {top_s}  (readiness {top_r['score']:.0f}/100)")
         if not top_r["ready"] and top_r.get("reasons"):
@@ -1378,11 +1473,12 @@ def main() -> None:
 
     # ── Save backtest_results.json ────────────────────────────
     out = {
-        "symbol":          symbol,
-        "days":            args.days,
-        "fg_val":          args.fg,
-        "initial_balance": initial_balance,
-        "run_at":          datetime.now(timezone.utc).isoformat(),
+        "symbol":             symbol,
+        "days":               args.days,
+        "fg_val":             args.fg,
+        "initial_balance":    initial_balance,
+        "run_at":             datetime.now(timezone.utc).isoformat(),
+        "used_offline_cache": all_data.get("used_offline_cache", False),
         "config": {
             "fee_pct":            cfg.get("fee_pct"),
             "slippage_pct":       cfg.get("slippage_pct"),

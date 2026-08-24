@@ -1446,3 +1446,108 @@ noise on an unchanged trajectory.
    PRs' descriptions) rather than a fourth read-through.
 5. Re-check egress before assuming another blocked day — same fast `curl`
    check as always, in case the policy changes without notice.
+
+### 2026-08-24 (egress still blocked, 22nd+ consecutive day; instead of another repeat status-check, built the offline candle cache this log has flagged as missing since 2026-08-02 — PR #5)
+
+**Egress re-tested first, same method as every prior check**: `api.binance.com`,
+`api.coingecko.com`, `api.kraken.com` all still `403` at the CONNECT tunnel stage
+(`gateway answered 403 to CONNECT (policy denial or upstream failure)` per
+`$HTTPS_PROXY/__agentproxy/status`), `pypi.org` still `200` as control. No change
+from every check since 2026-08-02 — this is now the ~22nd consecutive day (with a
+couple of gaps from the weekly-limit issue found on 08-17) this specific cloud
+environment cannot reach a crypto price host. `python backtest.py --symbol BTCUSDT
+--strategy auto --days 1095` (the plain-CLI reproduction of ~90/100 BTC / ~84/100
+SOL that's been "next step #1" since PR #2 merged on 08-20) is **still not possible
+from this environment** — that remains first in line for whoever next has working
+Binance access, in-environment or manual.
+
+**PR #3 and PR #4 checked**: both unchanged since the 08-23 entry — still open,
+`mergeable_state: clean`, zero new comments/reviews on either. A fourth close-read
+of the live-order code (after 08-21/08-22/08-23's three independent passes, all
+finding the same two already-fixed gaps) would be pure repetition, so this session
+didn't do a fourth. Per the 08-23 entry's own conclusion, further value there
+likely needs an actual Binance testnet exercise, not another manual read-through.
+
+**What this session did instead — every entry since 2026-08-02 has repeated the
+same line, "no local candle cache exists... no offline fallback for backtesting
+today." That's been true for 22 days and nothing has changed it. Built it.**
+
+Added an on-disk OHLCV cache + `--offline` flag to `backtest.py` (`bot.py`
+untouched — this is a measurement-tool change, same category as PR #2):
+- `fetch_history()` now write-through caches every successful live fetch to
+  `data_cache/<symbol>_<interval>.csv` (merged/deduped on `open_time`). Zero
+  behavior change for a normal online run beyond this side effect — verified by
+  running the existing bot.py smoke test and confirming untouched behavior.
+- New `--offline` flag: no network call is attempted at all (not even
+  `Client(...)` construction) — reads only from `data_cache/`. Raises a clear
+  `RuntimeError` if the requested symbol/interval was never cached, rather than
+  silently falling back to nothing or stale-wrong data.
+- Offline runs print an unmissable warning banner and set
+  `used_offline_cache: true` in the output JSON and the CLI's `OVERALL VERDICT`
+  block, specifically so a cached-data run can **never be mistaken for a live
+  readiness confirmation** — this matters a lot given this file's whole
+  methodology is built around not fooling ourselves on exactly that point.
+
+**Why this is genuinely useful, not busywork**: it doesn't fix the egress block
+(can't from here), but it means the *next* time any environment gets even a brief
+window of working Binance access — this one, or a manual run elsewhere — running
+the plain CLI once populates `data_cache/`, and every subsequent blocked session
+after that can iterate against real (if aging) historical data for dev/testing
+instead of being 100% dead in the water. It directly answers the gap this log has
+flagged as missing in nearly every entry since 2026-08-02, rather than re-stating
+it a 15th time.
+
+**Verification performed this session** (all offline, no Binance/network needed):
+- `python3 -m py_compile bot.py backtest.py` — clean.
+- Mocked-client smoke test: write-through cache write on first live fetch, correct
+  merge/dedupe across a second live fetch with new candles appended, offline read
+  (`client=None`) returning the right trailing window with
+  `df.attrs["offline_cache"] == True`, and a clear `RuntimeError` for a
+  never-cached symbol.
+- Full offline CLI dry run end-to-end: hand-seeded `data_cache/SYNTHUSDT_4h.csv`
+  and `..._1d.csv` with synthetic random-walk OHLCV, ran
+  `python backtest.py --offline --symbol SYNTHUSDT --strategy auto --days 60
+  --no-robustness` — completed the full pipeline (split analysis, walk-forward,
+  concentration, readiness check), printed the warning banner, and
+  `used_offline_cache: true` landed correctly in the output JSON. (Numbers from
+  that run are meaningless — synthetic random-walk noise, only 2 trades — this was
+  purely a plumbing test, not a real backtest result. Test cache files were
+  deleted before committing; `data_cache/` starts empty on `main`.)
+- Standard `bot.py` safety smoke test per this file's rules (re-run since
+  `backtest.py` imports from `bot.py`, though `bot.py` itself is unchanged):
+  `import bot`, `CONFIG` key assertions (`trailing_stop_enabled=False`,
+  `take_profit_rr=1.5`, `use_limit_orders=True` — all still correctly in place
+  from PR #1), `PaperTrader(200.0)` and
+  `LiveTrader(FakeClient(), 'BTCUSDT', 100.0)` both instantiate cleanly.
+
+**No CONFIG or strategy changes made** — this is purely additive tooling, doesn't
+touch `bot.py`, `--live`, or any live-trading path. Opened as **PR #5**
+(`crypto/offline-candle-cache` branch).
+
+**No push notification sent.** Nothing urgent or actionable-right-now for the
+human here — the egress block is unchanged and already well-documented, and PR #5
+is a normal, narrow, independently-verified change that can wait in the queue with
+PR #3/#4 rather than needing an interrupt.
+
+**What a stranger should do next:**
+1. **If egress is ever restored** (here or manually elsewhere), the single
+   highest-value action is still unchanged since 08-06: run the plain CLI
+   (`python backtest.py --symbol BTCUSDT --strategy auto --days 1095`, then
+   SOLUSDT) against current `main` and confirm it reproduces ~90/100 BTC / ~84/100
+   SOL. **Once that live run succeeds, `data_cache/` will be populated for the
+   first time** — from then on, PR #5's `--offline` flag becomes actually useful
+   for future blocked sessions instead of just tested-but-empty tooling. Then
+   UNIUSDT full-pipeline (still the oldest unclosed item from this routine's
+   original seed instructions, 24+ days blocked now).
+2. **PR #3, PR #4, and PR #5 are all safe to review** — three independent, narrow,
+   non-conflicting, already-verified changes. PR #5 touches only `backtest.py`
+   (different file than PR #3/#4's `bot.py` changes), so there's no merge-order
+   dependency between them.
+3. The trade_count/readiness human decision (2026-08-04/08-05 entries) is still
+   open and unaddressed by anything in this entry.
+4. Re-check egress before assuming another blocked day — same fast `curl` check as
+   always, in case the policy changes without notice.
+5. If a human ever runs a live backtest manually and wants to seed `data_cache/`
+   for future blocked sessions to use, no special steps needed — just run
+   `python backtest.py --symbol X --days Y` normally (without `--offline`); the
+   cache is written automatically as a side effect of any successful live fetch.
