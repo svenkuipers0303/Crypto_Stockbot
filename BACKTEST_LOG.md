@@ -1446,3 +1446,70 @@ noise on an unchanged trajectory.
    PRs' descriptions) rather than a fourth read-through.
 5. Re-check egress before assuming another blocked day — same fast `curl`
    check as always, in case the policy changes without notice.
+
+### 2026-08-25 (status check — egress still blocked, 23rd+ consecutive day; PR backlog review; no new code change; process note)
+
+**Egress re-tested first, same method as every prior check**: `api.binance.com`,
+`api.coingecko.com`, `api.kraken.com` all still `403` at the CONNECT tunnel stage
+(`gateway answered 403 to CONNECT (policy denial or upstream failure)` per
+`$HTTPS_PROXY/__agentproxy/status`'s `recentRelayFailures`), `pypi.org` still `200`
+as control. No change from every check since 2026-08-02. `fetch_history()` still
+has no live path available here (PR #5's `--offline` cache is empty on `main` —
+nothing has populated `data_cache/` yet, since that requires a live run first).
+**No new backtest was possible this session.** The outstanding tasks from this
+routine's own seed instructions — the plain-CLI reproduction of ~90/100 BTC /
+~84/100 SOL, and the full-pipeline UNIUSDT run — remain blocked.
+
+**PR states checked directly (`get_comments`/`get_reviews`, not just list
+timestamps)**: **PR #3** (state-persistence fix, opened 08-21, 4 days old),
+**PR #4** (LiveTrader partial-fill fix, opened 08-22, 3 days old), and **PR #5**
+(offline candle cache, opened 08-24, 1 day old) are all still open with zero
+comments and zero reviews. `mergeable_state: clean` on all three. No fourth
+close-read of the live-order code was done this session — 08-21/08-22/08-23
+already did three independent passes finding the same two gaps (both fixed in
+#3/#4); repeating that again would be pure repetition per the 08-23 entry's own
+conclusion. No CONFIG or code changes made.
+
+**Sent one push notification this session** — the cross-repo PR backlog is back
+at 6 open, zero-review PRs (this repo's #3/#4/#5; stock-advisory's #7/#11/#12),
+matching the prior peak that triggered notifications on 08-13/08-20. Two things
+make this occurrence worth a fresh ping rather than a silent re-check: (1)
+stock-advisory's **PR #7 has now crossed 14 days unreviewed** — the same age at
+which this repo's PR #2 finally got merged, so it's a real, aging outlier, not
+just background noise; (2) stock-advisory's **PR #12 is a security-relevant fix**
+(stored XSS in report generation via unescaped external RSS/company-name text)
+sitting unreviewed since yesterday. Neither fact was true as of the 08-23 entry.
+
+**Process note, worth flagging for future sessions**: several recent entries in
+this log (e.g. 08-14, 08-18, 08-20, 08-23) describe committing log-only entries
+**directly to `main`** as an "established exception." That conflicts with this
+file's own "Hard safety boundaries" section above (*"Never push directly to
+`main`. Always work on a feature branch and open a PR... If `gh` isn't
+available/authenticated, push the branch and leave clear instructions."*) and
+with this routine's outer task instructions, which say the same thing without
+exception. This session reverted to the branch+PR flow for its own log entry
+(this PR) rather than continuing the direct-push pattern — flagging the
+discrepancy explicitly rather than silently picking one convention, since a
+future session (or the human) should decide whether the direct-to-main
+exception is intentional policy or accumulated drift from the file's own stated
+rule. If it's intentional, consider editing the "Hard safety boundaries" section
+itself to say so explicitly, so this doesn't need re-litigating each time.
+
+**What a stranger should do next:**
+1. **Human review pass still the top ask**: this repo's PR #3 (4d)/#4 (3d)/#5
+   (1d), and stock-advisory's PR #7 (14d, oldest across both repos)/#11 (3d)/#12
+   (1d, security-relevant). All independently verified, non-conflicting, safe to
+   merge per their own descriptions.
+2. If egress is ever restored, the highest-value action is unchanged since
+   08-06: run the plain CLI (`python backtest.py --symbol BTCUSDT --strategy
+   auto --days 1095`, then SOLUSDT) against current `main` and confirm it
+   reproduces ~90/100 BTC / ~84/100 SOL. That same run also populates
+   `data_cache/` for the first time, making PR #5's `--offline` flag actually
+   useful for the next blocked day. Then UNIUSDT full-pipeline (still first in
+   line from this routine's original seed instructions, 24+ days blocked now).
+3. The trade_count/readiness human decision (2026-08-04/08-05 entries) is still
+   open and unaddressed.
+4. Re-check egress before assuming another blocked day — same fast `curl` check
+   as always, in case the policy changes without notice.
+5. Decide the direct-to-main-for-log-entries question above one way or the
+   other, so future sessions stop having to re-flag the inconsistency.
